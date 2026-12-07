@@ -3591,7 +3591,7 @@ static void pica_apt_hook(APT_HookType hook, void* param)
 		sms3ds_set_suspended(1); /* the game, the retrace timer and the status screen wait too */
 		/* up to 300 ms for it to stop (a frame start comes within one frame) */
 		for (int i = 0; i < 60 && !s_paused; i++) svcSleepThread(5000000LL);
-		fprintf(stderr, "[pica] suspended: the drawing %s\n", s_paused ? "stopped between frames" : "did not stop within 300 ms");
+		sms3ds_logf("[pica] suspended: the drawing %s\n", s_paused ? "stopped between frames" : "did not stop within 300 ms");
 	} else if (hook == APTHOOK_ONRESTORE || hook == APTHOOK_ONWAKEUP) {
 		if (!s_suspendReq) return;
 		s_suspendReq = 0;

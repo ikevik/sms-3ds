@@ -15,6 +15,14 @@
 #include <sys/iosupport.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <cxxabi.h>
+#include <dirent.h>
+#include <errno.h>
+#include <exception>
+#include <stdarg.h>
+#include <strings.h>
+#include <sys/lock.h>
+#include <typeinfo>
 
 extern "C" {
 void port_init(int argc, char** argv);
@@ -176,6 +184,10 @@ void SMS_main(void);  // the decomp's main(), renamed by port_compat.h (C++ link
 #define DISC_PATH "sdmc:/sms/GMSE01.iso"
 #define SMS_DIR   "sdmc:/sms"
 #define LOG_PATH  SMS_DIR "/log.txt"
+// The disc image the game reads: DISC_PATH, or the disc_image setting (autorun.txt's, then
+// settings.txt's: main()).
+static char s_discPath[256] = DISC_PATH;
+static u32 s_mainThreadId, s_gameThreadId;  // (fatal_halt: whose error it is)
 
 static volatile int g_phase;  // 0 not started, 1 port_init, 2 SMS_main, 3 SMS_main returned
 
@@ -325,6 +337,35 @@ static void teleport_now()
 	        t.z, p[0], p[1], p[2], t.facing ? int(t.deg) : deg);
 }
 
+// autorun.txt fatal_test = <seconds>:<oom|abort|exit|exit0>: the game thread ends the game that many
+// seconds after launch, at its PADRead, as a fatal error would: out of memory (an operator new that
+// cannot be met, no reserve), abort() or exit(3) (testing the error screen); or exit(0), the game's
+// own reset (a quit).
+static float s_fatalTestAt = -1.0f;
+static int s_fatalTestKind;  // 0 oom, 1 abort, 2 exit(3), 3 exit(0)
+static void fatal_test_now()
+{
+	if (s_fatalTestAt < 0.0f || float(osGetTime() - s_launchMs) / 1000.0f < s_fatalTestAt) return;
+	s_fatalTestAt = -1.0f;
+	static const char* const kKind[] = {"out of memory", "abort()", "exit(3)", "exit(0)"};
+	fprintf(stderr, "[3ds] autorun.txt fatal_test: %s on the game thread\n", kKind[s_fatalTestKind]);
+	if (s_fatalTestKind == 0) {
+		std::set_new_handler(nullptr);
+		void* volatile p = ::operator new(0x7FFFFFF0u);
+		(void)p;
+	} else if (s_fatalTestKind == 1) {
+		abort();
+	} else {
+		exit(s_fatalTestKind == 3 ? 0 : 3);
+	}
+}
+// pad3ds_frame_hook: autorun.txt's teleports and fatal_test.
+static void frame_hooks()
+{
+	teleport_now();
+	fatal_test_now();
+}
+
 // Logs once a second, and at once whenever the state, area, movie or director changes.
 // frames and batches are GX3DS_GetStats totals; draws/frame is over the time since the last line.
 // autorun.txt flags_on = <flag>,...: those game flags kept set (testing: Delfino Plaza's gates
@@ -337,7 +378,11 @@ public:
 static u32 s_flagsOn[16];
 static int s_nFlagsOn;
 
-static void log_scene(uint32_t frames, uint32_t batches)
+// Still at the Nintendo logo after 30 s (log_scene), and no frame for 5 s (check_stall): said on the
+// bottom screen by draw_status, on the thread that draws it (the console has no lock: two threads
+// printing at once mixed their rows).
+static volatile bool s_logoHint, s_stallHint;
+static void log_scene(uint32_t frames, uint32_t batches, bool away)
 {
 	if (TFlagManager* fm = TFlagManager::smInstance)
 		for (int i = 0; i < s_nFlagsOn; i++) fm->setBool(true, s_flagsOn[i]);
@@ -352,6 +397,26 @@ static void log_scene(uint32_t frames, uint32_t batches)
 	// go (the stages left behind filled the heap: crash dump 41).
 	if (have_last && (s.curr_stage != last.curr_stage || s.curr_scen != last.curr_scen)) GX3DS_NewStage();
 	if (!have_last || s.curr_stage != last.curr_stage) SMS3DS_LiteStage(s.curr_stage);  // (its draw distance)
+	// Still at the Nintendo logo after 30 s (it takes about 5): the game waits for a file the disc
+	// layer cannot read, as with an image that passed the start's check but is damaged inside, or a
+	// card that stopped answering (issue #4). Said once, in the log and on the bottom screen. Timed
+	// by the system tick (osGetTime steps back now and then), from the start again after the HOME
+	// Menu or sleep (away). The bottom screen's line is draw_status's, while the game is still there.
+	static u64 nlogoSince;
+	static bool nlogoSaid;
+	const u64 tickMs = svcGetSystemTick() / (SYSCLOCK_ARM11 / 1000);
+	if (s.state != 3) {
+		nlogoSince = 0;
+		s_logoHint = false;
+	} else if (!nlogoSince || away) {
+		nlogoSince = tickMs;
+	} else if (!nlogoSaid && tickMs - nlogoSince >= 30000) {
+		nlogoSaid = true;
+		fprintf(stderr, "[disc] still at the Nintendo logo after 30 s: the game is waiting for a file from %s (a damaged image, or "
+		        "an SD card that stopped answering?)\n", s_discPath);
+		flush_log();
+		s_logoHint = true;
+	}
 	if (!changed && now - last_ms < 1000)
 		return;
 	fprintf(stderr,
@@ -398,22 +463,47 @@ static void log_scene(uint32_t frames, uint32_t batches)
 // No new frame for 5 s: says where the renderer is on the game thread and dumps the emulated
 // threads, once, then every 30 s while it lasts. Batches still rising means the game is drawing
 // but never presents; C3D_FrameBegin means the GPU never finished the last frame.
-static void check_stall(uint32_t frames, uint32_t batches)
+static void check_stall(uint32_t frames, uint32_t batches, u64 awayMs)
 {
 	static uint32_t last_frames = ~0u;
 	static u64 since;
 	static int reports;
+	static bool setupSeen;  // a stage's director in its setup (state 0) during this gap
 	// Milliseconds from the system tick: osGetTime follows the clock, which steps back now and
 	// then, and a step back read as a stall of billions of seconds (17 Oct log, frame 4588).
 	u64 now = svcGetSystemTick() / (SYSCLOCK_ARM11 / 1000);
-	if (frames != last_frames) {
-		if (reports)
-			fprintf(stderr, "[stall] frames moving again at %lu, after %.1f s\n", (unsigned long)frames, double(now - since) / 1000.0);
+	// Back from the HOME Menu or sleep (awayMs of it): timed from now (the time away is no gap of
+	// the game's).
+	if (awayMs) {
+		if (reports) {
+			const u64 into = now - since > awayMs ? now - since - awayMs : 0;
+			fprintf(stderr, "[stall] the HOME Menu or sleep after %.1f s of it (%.1f s away), at frame %lu: timed again from the return\n",
+			        double(into) / 1000.0, double(awayMs) / 1000.0, (unsigned long)frames);
+		}
 		last_frames = frames;
 		since = now;
 		reports = 0;
+		setupSeen = false;
 		return;
 	}
+	if (frames != last_frames) {
+		if (reports)
+			fprintf(stderr, "[stall] frames moving again at %lu, after %.1f s\n", (unsigned long)frames, double(now - since) / 1000.0);
+		// A shorter gap, of 2 s or more: said too (issue #2's reporter had one of ~4 s, with no line
+		// for it). Each stage's setup has one (3 s in Delfino Plaza, in Azahar: TMarDirector's
+		// setupObjects on the game thread), said as such: its director seen in state 0 during the gap
+		// (it has left that state by the time the frames resume).
+		else if (last_frames != ~0u && now - since >= 2000)
+			fprintf(stderr, "[hitch] no frame for %.1f s, until frame %lu (%s%s)\n", double(now - since) / 1000.0,
+			        (unsigned long)frames, app_state_name(read_scene().state), setupSeen ? ", a stage's setup" : "");
+		last_frames = frames;
+		since = now;
+		reports = 0;
+		setupSeen = false;
+		s_stallHint = false;
+		return;
+	}
+	if (!setupSeen && now - since >= 1000 && read_scene().mar_state == 0) setupSeen = true;
 	u64 secs = (now - since) / 1000;
 	if (secs < 5 || (reports && secs < 5 + 30u * (u64)reports)) return;
 	reports++;
@@ -429,7 +519,7 @@ static void check_stall(uint32_t frames, uint32_t batches)
 	flush_log();
 	dump_os_threads("no frame for 5 s");
 	flush_log();
-	printf("\x1b[29;0Hstalled: %.30s", pica_where());
+	s_stallHint = true;  // (row 29, draw_status's, until the frames move again)
 }
 
 // The log's SD writes, on a thread of their own. stderr goes to the "log:" device, a 256 KB ring in
@@ -468,14 +558,17 @@ static ssize_t log_write(struct _reent*, void*, const char* p, size_t n)
 	return (ssize_t)n;
 }
 
-// The ring into the file, in order (the file's lock held throughout), then committed.
-static void log_drain(void)
+// The ring into the file, in order (the file's lock held throughout), then committed. Returns how
+// long the commit took, in ms; -1 with nothing new to commit (none made: an empty commit took a slow
+// card 5 s).
+static int log_drain(void)
 {
 	static char chunk[16 << 10];
 	static uint32_t saidDropped;
 	LightLock_Lock(&s_logFileLock);
 	const u64 t0 = svcGetSystemTick();
-	uint32_t bytes = 0;
+	uint32_t bytes = 0, ms = 0;
+	bool said = false, committed = false;
 	for (;;) {
 		LightLock_Lock(&s_logRingLock);
 		uint32_t n = s_logHead - s_logTail;
@@ -494,31 +587,60 @@ static void log_drain(void)
 		if (s_logFile && dropped != saidDropped) {
 			fprintf(s_logFile, "[log] %lu bytes of the log lost so far: the SD card fell behind\n", (unsigned long)dropped);
 			saidDropped = dropped;
+			said = true;
 		}
 		if (!n) break;
 	}
-	if (s_logFile) {
+	if (s_logFile && (bytes || said)) {
+		committed = true;
 		fflush(s_logFile);
 		fsync(fileno(s_logFile));
 		if (s_logCardDelayMs && !s_logInPlace) svcSleepThread(s_logCardDelayMs * 1000000LL);
-		// A slow card said in the log, after the lines it held: this thread alone waited for it.
-		const uint32_t ms = uint32_t((svcGetSystemTick() - t0) / (SYSCLOCK_ARM11 / 1000));
+		// A slow card said in the log, after the lines it held: this thread alone waited for it. The
+		// game's own reads from the card (the disc image) can wait for it as long, though.
+		ms = uint32_t((svcGetSystemTick() - t0) / (SYSCLOCK_ARM11 / 1000));
 		if (ms >= 1000) {
 			s_logSlowWrites++;
 			if (ms > s_logSlowestMs) s_logSlowestMs = ms;
-			fprintf(s_logFile, "[log] the SD card took %lu ms for %lu KB of the log (%lu commits over a second so far, the longest %lu ms; the game did not wait)\n",
+			fprintf(s_logFile, "[log] the SD card took %lu ms for %lu KB of the log (%lu commits over a second so far, the longest %lu ms; "
+			        "logging did not hold the game, but its disc reads from this card can wait as long)\n",
 			        (unsigned long)ms, (unsigned long)(bytes >> 10), (unsigned long)s_logSlowWrites, (unsigned long)s_logSlowestMs);
 		}
 	}
 	LightLock_Unlock(&s_logFileLock);
+	return committed ? (int)ms : -1;
 }
 
+// Commits once a second, or at once when asked (flush_log) or when the ring is half full. After a
+// commit of a second or more (a slow SD card: issue #2's took 2-8 s now and then, an empty one 5 s)
+// only every 10 s unless asked: each commit holds the card, and the game's disc reads wait behind
+// it. Back to every second after six quick commits in a row (a minute), the slow ones having been a
+// passing spell.
 static void log_writer(void*)
 {
+	u64 last = 0;
+	bool slow = false;
+	int quick = 0;
 	for (;;) {
-		LightEvent_WaitTimeout(&s_logWake, 1000000000LL);
+		const bool asked = LightEvent_WaitTimeout(&s_logWake, 1000000000LL) == 0;
 		if (sms3ds_ending) sms3ds_park();
-		if (!s_logInPlace) log_drain();
+		if (s_logInPlace) continue;
+		const u64 now = svcGetSystemTick() / (SYSCLOCK_ARM11 / 1000);
+		if (slow && !asked && now - last < 10000) continue;
+		const int ms = log_drain();
+		last = svcGetSystemTick() / (SYSCLOCK_ARM11 / 1000);
+		if (ms < 0) continue;  // (nothing to commit: no word on the card)
+		if (ms >= 1000 && !slow) {
+			slow = true;
+			fprintf(stderr, "[log] a slow SD card: the log committed every 10 s from now, not every second (a crash can lose "
+			        "the last 10 s or more of it)\n");
+		}
+		quick = ms >= 1000 ? 0 : ms < 250 ? quick + 1 : quick;
+		if (slow && quick >= 6) {
+			slow = false;
+			quick = 0;
+			fprintf(stderr, "[log] the SD card quick again: the log committed every second\n");
+		}
 	}
 }
 
@@ -553,6 +675,7 @@ static void log_start(void)
 // Commits the log to the SD card. Written data only becomes part of the file when it is flushed
 // or closed, so a console turned off without this leaves gaps and stale bytes in log.txt. Hands the
 // writing to log_writer; written here, waiting for the card, while quitting or without a writer.
+// (The once-a-second flushes are log_flush_routine: the writer commits on its own clock.)
 static void flush_log(void)
 {
 	fflush(stderr);
@@ -563,6 +686,13 @@ static void flush_log(void)
 	} else {
 		log_drain();
 	}
+}
+static void log_flush_routine(void)
+{
+	if (s_logRingOn && s_logWriterOn && !s_logInPlace && !sms3ds_ending)
+		fflush(stderr);  // (into the ring: the writer takes it on its own clock)
+	else
+		flush_log();
 }
 
 // sdmc:/sms/settings.txt as first written: the settings that do something on the 3DS, at its
@@ -817,6 +947,41 @@ static bool setting_value(const char* path, const char* name, char* out, size_t 
 	return found;
 }
 
+// A setting's whole value, spaces and all, read as sms-pc-port reads settings.txt (port_runtime.cpp,
+// load_settings): the key trimmed, the value to the line's end less a trailing " #" comment, from the
+// first line that gives one. For disc_image, whose file names have spaces ("Super Mario Sunshine
+// (USA).iso"), under that name or sms-pc-port's SMS_DISC_IMAGE (alt).
+static bool setting_line(const char* path, const char* name, const char* alt, char* out, size_t outSize)
+{
+	FILE* f = fopen(path, "r");
+	if (!f) return false;
+	char line[1024];
+	bool found = false;
+	while (!found && fgets(line, sizeof line, f)) {
+		char* p = line;
+		while (*p == ' ' || *p == '\t') p++;
+		char* eq = strchr(p, '=');
+		if (*p == '#' || !eq) continue;
+		char* ke = eq;
+		while (ke > p && (ke[-1] == ' ' || ke[-1] == '\t')) ke--;
+		*ke = 0;
+		if (strcmp(p, name) != 0 && !(alt && strcmp(p, alt) == 0)) continue;
+		char* v = eq + 1;
+		while (*v == ' ' || *v == '\t') v++;
+		char* ve = v + strlen(v);
+		while (ve > v && (ve[-1] == '\n' || ve[-1] == '\r' || ve[-1] == ' ' || ve[-1] == '\t')) ve--;
+		*ve = 0;
+		if (char* c = strstr(v, " #")) {
+			*c = 0;
+			while (c > v && (c[-1] == ' ' || c[-1] == '\t')) *--c = 0;
+		}
+		found = *v != 0;
+		if (found) snprintf(out, outSize, "%s", v);
+	}
+	fclose(f);
+	return found;
+}
+
 // Whether settings.txt gives `name` a value (a line "name = value").
 static bool setting_given(const char* path, const char* name)
 {
@@ -842,8 +1007,8 @@ static bool setting_given(const char* path, const char* name)
 static void* game_thread(void*)
 {
 	static char a0[] = "sms3ds";
-	static char a1[] = DISC_PATH;
-	char* argv[] = {a0, a1, NULL};
+	char* argv[] = {a0, s_discPath, NULL};
+	svcGetThreadId(&s_gameThreadId, CUR_THREAD_HANDLE);  // (fatal_halt: the game thread's own error)
 	// Everything the game keeps lives under sdmc:/sms/, next to the disc image: the memory card
 	// (sms-pc-port's card.cpp: SMS_SAVE_DIR), settings.txt (port_runtime.cpp: SMS_SETTINGS), and,
 	// through the working directory, the relative lookups (mods/, mods/languages/,
@@ -1076,11 +1241,20 @@ static void* game_thread(void*)
 					tp.facing = n == 5;
 					if (n >= 4) s_nTp++;
 				}
-				if (s_nTp) pad3ds_frame_hook = teleport_now;
+				if (s_nTp) pad3ds_frame_hook = frame_hooks;
 				fprintf(stderr, "[3ds] autorun.txt: %d teleports\n", s_nTp);
 			}
 			if (s_nPress || s_nShot)
 				fprintf(stderr, "[3ds] autorun.txt: %d scripted button presses, %d screenshots\n", s_nPress, s_nShot);
+			if (setting_value(kAutoPath, "fatal_test", list, sizeof list)) {
+				char* c = strchr(list, ':');
+				if (c) {
+					s_fatalTestKind = strstr(c, "abort") ? 1 : strstr(c, "exit0") ? 3 : strstr(c, "exit") ? 2 : 0;
+					s_fatalTestAt = float(atof(list));
+					pad3ds_frame_hook = frame_hooks;
+					fprintf(stderr, "[3ds] autorun.txt: fatal_test at %.0f s (%s)\n", double(s_fatalTestAt), c + 1);
+				}
+			}
 		}
 		if (setting_value(kAutoPath, "timeline", v, sizeof v)) s_timelineAt = atoi(v);
 		if (setting_value(kAutoPath, "perf_timers", v, sizeof v)) GX3DS_SetPerfTimers(strcmp(v, "on") == 0);
@@ -1120,6 +1294,7 @@ static void* game_thread(void*)
 		        nativeJ3D == 1 ? "on" : nativeJ3D == 2 ? "check" : nativeJ3D == 3 ? "verify" : "off", bufs,
 		        GXPC_J3DPackages ? "compiled shapes" : "no compiled shapes");
 	}
+	setenv("SMS_DISC_IMAGE", s_discPath, 1);  // (over settings.txt's disc_image: the one main() checked)
 	g_phase = 1;
 	port_init(2, argv);
 	g_phase = 2;
@@ -1170,6 +1345,20 @@ static void draw_status(const uint32_t* s) {
 			printf("\x1b[14;0HMario %6.0f %6.0f %6.0f facing %3d ", p[0], p[1], p[2], deg);
 		else
 			printf("\x1b[14;0H%38s", "");
+	}
+	// Row 15: the Nintendo-logo hint (log_scene), cleared once the game is past the logo. Row 29: a
+	// stall's (check_stall), until the frames move again.
+	static bool logoShown, stallShown;
+	if (s_logoHint || logoShown) {
+		logoShown = s_logoHint;
+		printf(logoShown ? "\x1b[15;0H\x1b[33mStuck at the logo? sms/log.txt [disc]\x1b[0m\x1b[K" : "\x1b[15;0H\x1b[K");
+	}
+	if (s_stallHint || stallShown) {
+		stallShown = s_stallHint;
+		if (stallShown)
+			printf("\x1b[29;0Hstalled: %.30s\x1b[K", pica_where());
+		else
+			printf("\x1b[29;0H\x1b[K");
 	}
 	printf("\x1b[16;0Hdropped draws %lu\ncolours: %-14s\n", (unsigned long)pica_dropped(),
 	       GX3DS_GetDebugColors() == 1 ? "debug (per draw)" : GX3DS_GetDebugColors() == 2 ? "opaque"
@@ -1222,8 +1411,394 @@ static void status_thread(void*) {
 		GX3DS_GetStats(s);
 		if (s_statusDraw) draw_status(s);
 		static unsigned n;
-		if (++n % 2 == 0) flush_log();  // the log's SD write, once a second, off the game's core too
+		if (++n % 2 == 0) log_flush_routine();  // stderr's buffer into the log's ring, once a second
 	}
+}
+
+// --- a fatal error, said on the bottom screen ------------------------------------------------------
+// A fatal error on another thread (abort(): OSPanic, the GX layer's fatal(), an exception nothing
+// catches such as std::bad_alloc; or exit(): the disc layer's) ended the process at once, the
+// port's other threads still running. The status thread, drawing the bottom screen as the process's
+// memory went, faulted, and Luma's crash screen took the error's place (issue #6, the sand bird: the
+// log stopped there with no cause). Now the log is written first (the cause, the thread's stack, the
+// emulated threads), then the main loop stops the other threads as for a quit and the bottom screen
+// says what happened, with the log's last lines, until START closes the game. With no main loop to
+// show it (or one that stops going round for 5 s), the threads are stopped here and the process ends
+// as before.
+extern "C" char __start__[], __exidx_start[];  // 3dsx.ld: code and read-only data
+static char s_haltCause[512];  // what the bottom screen says (lines of at most 40 characters)
+static char s_haltTail[400];   // the log's last lines before the error
+static bool s_haltDisc;        // the disc check's (no log lines, no report)
+// 0: no error on screen; 4: one being written; 1: written, for the main loop to show; 2: shown;
+// 3: no one will show it (the process ends from the thread whose error it is).
+static volatile int s_halt;
+static u32 s_fatalThread;      // the first fatal error's thread (0: none yet)
+static volatile bool s_mainLoopOn, s_quitting;
+static volatile u32 s_mainBeat;          // the main loop's passes (fatal_halt: is it going round?)
+static volatile int s_gameStopped;       // the game thread waits in fatal_halt or exit(), not at PADRead
+static volatile int s_quitAsked;         // exit(0) on another thread: a quit as from START + SELECT
+
+// The error's lines and screen without waiting on stdio's locks for good: a thread that stopped for
+// good can hold one (newlib's dtoa calls abort() inside printf when the heap is full, its stream
+// locked), and a wait on it would hang the error screen and the quit. stderr is taken if it comes
+// free within 200 ms, else the line goes straight into the log's ring (and from then on stderr is
+// tried once, with no wait). The bottom screen is written with write(), past stdout's lock (the
+// console's stdout is unbuffered).
+static volatile bool s_stderrStuck;
+static bool stderr_try_lock(void)
+{
+	for (int i = 0, tries = s_stderrStuck ? 1 : 200; i < tries; i++) {
+		if (__libc_lock_try_acquire_recursive(&stderr->_lock) == 0) return true;
+		if (i + 1 < tries) svcSleepThread(1000000LL);
+	}
+	s_stderrStuck = true;
+	return false;
+}
+static void stderr_unlock(void) { __libc_lock_release_recursive(&stderr->_lock); }
+static void safe_vlog(const char* fmt, va_list ap)
+{
+	char b[768];
+	int n = vsnprintf(b, sizeof b, fmt, ap);
+	if (n <= 0) return;
+	if (n >= (int)sizeof b) n = (int)sizeof b - 1;
+	if (stderr_try_lock()) {
+		fputs(b, stderr);
+		stderr_unlock();
+	} else if (s_logRingOn) {
+		log_write(nullptr, nullptr, b, (size_t)n);
+	}
+}
+static void safe_log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+static void safe_log(const char* fmt, ...)
+{
+	va_list ap;
+	va_start(ap, fmt);
+	safe_vlog(fmt, ap);
+	va_end(ap);
+}
+// A line from code that can run after a fatal error (the main loop's, pica_draw.c's HOME Menu hook,
+// audio_3ds.cpp's at the quit: pad_3ds.h): fprintf until one, then safe_log's way. (pad_3ds.c has the
+// plain fprintf, for builds without this file.)
+extern "C" void sms3ds_logf(const char* fmt, ...)
+{
+	va_list ap;
+	va_start(ap, fmt);
+	if (s_fatalThread)
+		safe_vlog(fmt, ap);
+	else
+		vfprintf(stderr, fmt, ap);
+	va_end(ap);
+}
+// stderr's buffer (if it can be had) and the log's ring to the SD card, on this thread.
+static void safe_commit(void)
+{
+	if (stderr_try_lock()) {
+		fflush(stderr);
+		if (!s_logRingOn) fsync(fileno(stderr));
+		stderr_unlock();
+	}
+	if (s_logRingOn) log_drain();
+}
+static void safe_print(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+static void safe_print(const char* fmt, ...)
+{
+	char b[1536];
+	va_list ap;
+	va_start(ap, fmt);
+	int n = vsnprintf(b, sizeof b, fmt, ap);
+	va_end(ap);
+	if (n <= 0) return;
+	if (n >= (int)sizeof b) n = (int)sizeof b - 1;
+	for (int done = 0; done < n;) {
+		const ssize_t w = write(STDOUT_FILENO, b + done, (size_t)(n - done));
+		if (w <= 0) break;
+		done += (int)w;
+	}
+}
+
+// The log's last few lines that are not routine ([scene], [perf], ...), oldest first and each cut to
+// 78 characters (two lines of the bottom screen): what the game said just before it stopped. From
+// the ring, which still holds the lines already written to the SD card.
+static bool routine_line(const char* p)
+{
+	static const char* const kRoutine[] = {"[scene]", "[mar]", "[perf]", "[thp]", "[log]", "[hitch]", "[threads]", "[audio]", "[stub]"};
+	for (const char* r : kRoutine)
+		if (strncmp(p, r, strlen(r)) == 0) return true;
+	return false;
+}
+static void log_tail(char* out, size_t outSize, int maxLines)
+{
+	out[0] = 0;
+	if (!s_logRingOn) return;
+	static char buf[4096];
+	LightLock_Lock(&s_logRingLock);
+	const uint32_t n = s_logHead < sizeof buf ? s_logHead : sizeof buf;
+	for (uint32_t i = 0; i < n; i++) buf[i] = s_logRing[(s_logHead - n + i) % sizeof s_logRing];
+	LightLock_Unlock(&s_logRingLock);
+	int start[8], len[8], k = 0, end = (int)n;
+	while (end > 0 && k < maxLines && k < 8) {
+		int e = end;
+		while (e > 0 && (buf[e - 1] == '\n' || buf[e - 1] == '\r')) e--;
+		int b = e;
+		while (b > 0 && buf[b - 1] != '\n') b--;
+		end = b;
+		if (b == 0 && n == sizeof buf) break;  // (a line cut by the window)
+		if (e > b && !routine_line(buf + b)) start[k] = b, len[k] = e - b, k++;
+	}
+	size_t at = 0;
+	for (int i = k - 1; i >= 0; i--) {
+		const int l = len[i] < 78 ? len[i] : 78;
+		if (at + l + 2 > outSize) break;
+		memcpy(out + at, buf + start[i], l);
+		at += l;
+		out[at++] = '\n';
+	}
+	out[at] = 0;
+}
+
+// On the main thread: the other threads stopped as for a quit (main()'s end). The status thread
+// joined, so that it never draws again; the game thread parked at its next PADRead (unless it is the
+// one that stopped); the renderer's waits parked; the sound stopped. From here the log is written
+// on the thread that logs (its writer parks with the rest).
+static void stop_for_halt(void)
+{
+	s_logInPlace = true;
+	s_statusDraw = false;
+	if (s_statusThread) {
+		s_statusRun = false;
+		if (R_SUCCEEDED(threadJoin(s_statusThread, 1000000000ull)))  // at most 1 s
+			threadFree(s_statusThread);
+		else
+			safe_log("[3ds] halt: the status thread did not stop within 1 s\n");
+		s_statusThread = nullptr;
+	}
+	pad3ds_quit = 1;
+	for (int i = 0; i < 40 && !pad3ds_parked && !s_gameStopped && !s_haltDisc; i++) svcSleepThread(10000000LL);  // at most 400 ms
+	sms3ds_ending = 1;
+	pica_request_stop();
+	SMS3DS_AudioExit();
+	safe_log("[3ds] halt: the game thread %s; the other threads stopped\n",
+	         s_haltDisc ? "never started" : s_gameStopped ? "is the one that stopped" : pad3ds_parked ? "stopped at PADRead"
+	                                                                                    : "did not stop at PADRead");
+	// (Committed once the screen is written: halt_screen. A slow card held it for seconds.)
+}
+
+// The bottom screen as a PPM image, in an unattended autorun.txt run: the error screen checked with
+// no one to look at it.
+static void bottom_shot(const char* path)
+{
+	u16 w = 0, h = 0;  // (240 and 320: the screen's memory is turned a quarter)
+	const u8* fb = gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, &w, &h);
+	const GSPGPU_FramebufferFormat fmt = gfxGetScreenFormat(GFX_BOTTOM);
+	FILE* f = fb && w == 240 && h == 320 ? fopen(path, "wb") : nullptr;
+	if (!f) return;
+	fprintf(f, "P6 320 240 255\n");
+	static u8 row[320 * 3];
+	for (int y = 0; y < 240; y++) {
+		for (int x = 0; x < 320; x++) {
+			const int i = x * 240 + (239 - y);
+			u8* o = row + x * 3;
+			if (fmt == GSP_RGB565_OES) {
+				const u16 px = ((const u16*)fb)[i];
+				o[0] = u8((px >> 11) << 3), o[1] = u8(((px >> 5) & 63) << 2), o[2] = u8((px & 31) << 3);
+			} else if (fmt == GSP_BGR8_OES) {
+				o[0] = fb[i * 3 + 2], o[1] = fb[i * 3 + 1], o[2] = fb[i * 3];
+			} else {
+				o[0] = o[1] = o[2] = 0;
+			}
+		}
+		fwrite(row, 1, sizeof row, f);
+	}
+	fclose(f);
+}
+
+// On the main thread: the error on the bottom screen until START is pressed (10 s in an unattended
+// autorun.txt run), or the game is closed from the HOME Menu. Then the quit as from START + SELECT.
+static void halt_screen(void)
+{
+	stop_for_halt();
+	safe_print("\x1b[2J\x1b[0;0H\x1b[31;1m%s\x1b[0m\n\n%s\n",
+	           s_haltDisc ? "The disc image can't be used." : "The game stopped: a fatal error.", s_haltCause);
+	if (s_haltTail[0]) safe_print("\nThe log's last lines:\n\x1b[33m%s\x1b[0m", s_haltTail);
+	if (!s_haltDisc)
+		safe_print("\nThe log is sms/log.txt on the SD card\n(the next start keeps it as\nlog-prev.txt). Please "
+		           "report this at\ngithub.com/ikevik/sms-3ds/issues\n");
+	safe_print("\nPress START to close the game.");
+	gfxFlushBuffers();
+	safe_log("[3ds] halted: the error is on the bottom screen; START closes the game\n");
+	safe_commit();
+	const bool unattended = s_quitAfter > 0 || s_profAuto > 0 || s_profAutoQuit ||
+	                        setting_given(SMS_DIR "/autorun.txt", "quit_after");
+	if (unattended) bottom_shot(SMS_DIR "/shot-halt.ppm");
+	const u64 t0 = osGetTime();
+	hidScanInput();
+	u32 prev = hidKeysHeld();
+	while (aptMainLoop()) {
+		hidScanInput();
+		const u32 held = hidKeysHeld();
+		if (held & ~prev & KEY_START) break;
+		prev = held;
+		if (unattended && osGetTime() - t0 >= 10000) {
+			safe_log("[3ds] halted: closing after 10 s (an unattended autorun.txt run)\n");
+			break;
+		}
+		gspWaitForVBlank();
+	}
+}
+
+// Every fatal error comes here first (abort(), an uncaught exception, exit() or _exit() on another
+// thread). The first one is logged and handed to the main loop, and its thread waits there for the
+// process to end; any other thread's waits too. Returns only to the thread whose error it is when
+// nothing will show it (the process then ends from that thread, as before), or on its second call
+// (abort's _exit, then __appExit).
+static void fatal_halt(const char* cause)
+{
+	u32 id = 0;
+	svcGetThreadId(&id, CUR_THREAD_HANDLE);
+	const bool onMain = id == s_mainThreadId;
+	u32 first = 0;
+	if (!__atomic_compare_exchange_n(&s_fatalThread, &first, id, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		if (first == id || onMain) return;
+		if (id == s_gameThreadId) s_gameStopped = 1;
+		safe_log("[3ds] and a fatal error on thread %lu too, which waits: %s\n", (unsigned long)id, cause);
+		safe_commit();
+		sms3ds_park();
+	}
+	if (id == s_gameThreadId) s_gameStopped = 1;
+	// The log's last lines, then this error's: written here (the writer may be in a slow commit; the
+	// main loop goes on meanwhile, its own lines handed to the writer as before).
+	static char tail[sizeof s_haltTail];
+	if (stderr_try_lock()) {
+		fflush(stderr);
+		stderr_unlock();
+	}
+	log_tail(tail, sizeof tail, 4);
+	char line[sizeof s_haltCause];
+	snprintf(line, sizeof line, "%s", cause);
+	for (char* p = line; *p; p++)
+		if (*p == '\n') *p = ' ';
+	safe_log("[3ds] fatal error on %s (thread %lu): %s\n", onMain ? "the main thread" : "another thread", (unsigned long)id, line);
+	if (!onMain) {
+		// Words on this thread's stack that point into code or read-only data, nearest first: its
+		// callers among them (build/elf-archive's ELF, addr2line).
+		const u32* sp = (const u32*)__builtin_frame_address(0);
+		const u32 lo = (u32)(uintptr_t)__start__, hi = (u32)(uintptr_t)__exidx_start;
+		char st[48 * 9 + 1];
+		int at = 0;
+		for (int i = 0, shown = 0; i < 512 && shown < 48; i++)
+			if (sp[i] >= lo && sp[i] < hi && !(sp[i] & 3)) at += snprintf(st + at, sizeof st - at, " %08lx", (unsigned long)sp[i]), shown++;
+		st[at] = 0;
+		safe_log("[3ds]   code addresses on its stack:%s\n", st);
+	}
+	if (stderr_try_lock()) {
+		dump_os_threads("at the fatal error");
+		stderr_unlock();
+	}
+	safe_commit();
+	// The screen, unless another error (or the disc check's) has it already: claimed (4), written,
+	// then handed to the main loop (1); the main thread shows its own (2).
+	int none = 0;
+	const bool mine = __atomic_compare_exchange_n(&s_halt, &none, 4, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+	if (mine) {
+		snprintf(s_haltCause, sizeof s_haltCause, "%s", cause);
+		memcpy(s_haltTail, tail, sizeof tail);
+		__atomic_store_n(&s_halt, onMain ? 2 : 1, __ATOMIC_RELEASE);
+	}
+	if (onMain) {
+		if (mine) halt_screen();
+		return;
+	}
+	if (!mine) {
+		safe_log("[3ds] an error is on the screen already; thread %lu waits for the end\n", (unsigned long)id);
+		safe_commit();
+		sms3ds_park();
+	}
+	// The main loop takes it at the top of its next pass. Given up only once it has stopped going
+	// round for 5 s (blocked), or after a minute; the time in the HOME Menu or asleep not counted (the
+	// main loop waits in aptMainLoop then).
+	u32 beat = s_mainBeat;
+	for (int i = 0, still = 0; i < 6000 && still < 500 && s_halt == 1 && s_mainLoopOn && !s_quitting; i++) {
+		svcSleepThread(10000000LL);
+		if (sms3ds_suspended) i--;
+		if (s_mainBeat != beat || sms3ds_suspended) beat = s_mainBeat, still = 0;
+		else still++;
+	}
+	int asked = 1;
+	if (!__atomic_compare_exchange_n(&s_halt, &asked, 3, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		safe_log("[3ds] the main loop shows the error; thread %lu waits for the end\n", (unsigned long)id);
+		safe_commit();
+		sms3ds_park();
+	}
+	if (s_quitting) {  // the main thread is ending the process already
+		safe_log("[3ds] the main thread is quitting already; thread %lu waits for the end\n", (unsigned long)id);
+		safe_commit();
+		sms3ds_park();
+	}
+	safe_log("[3ds] no main loop to show the error%s: the process ends from thread %lu\n",
+	         s_mainLoopOn ? " (it stopped going round)" : "", (unsigned long)id);
+	s_logInPlace = true;
+	s_statusDraw = false;
+	s_statusRun = false;
+	if (s_statusThread) {
+		u32 sid = 0;
+		svcGetThreadId(&sid, threadGetHandle(s_statusThread));
+		if (sid != id) threadJoin(s_statusThread, 1000000000ull);  // (it drew as the memory went: issue #6)
+	}
+	pad3ds_quit = 1;
+	sms3ds_ending = 1;
+	pica_request_stop();
+	svcSleepThread(100000000LL);
+	safe_commit();
+}
+
+// abort() in place of newlib's, which raises SIGABRT and then calls _exit(1): newlib keeps each
+// thread's signal handlers apart, so a SIGABRT handler set on the main thread never saw another
+// thread's abort().
+extern "C" void abort(void)
+{
+	fatal_halt("abort(): the game stopped itself (the\nlog's last lines say why).");
+	_exit(1);
+}
+// An exception nothing catches (std::bad_alloc from a full heap): std::terminate. The C++ runtime's
+// own handler logged its type; this one says it on the screen.
+static void on_terminate()
+{
+	const std::type_info* t = abi::__cxa_current_exception_type();
+	const char* name = t ? t->name() : nullptr;
+	char cause[160];
+	if (name && strcmp(name, "St9bad_alloc") == 0)
+		snprintf(cause, sizeof cause, "Out of memory: the heap had no room\nleft (std::bad_alloc).");
+	else if (name)
+		snprintf(cause, sizeof cause, "An error nothing handled (a C++\nexception, %.60s).", name);
+	else
+		snprintf(cause, sizeof cause, "std::terminate with no exception.");
+	safe_log("[3ds] std::terminate: %s\n", name ? name : "no exception");
+	fatal_halt(cause);
+	abort();
+}
+// exit() (the Makefile's -Wl,--wrap=exit), before exit's handlers and the static destructors run:
+// with the other threads still running, those freed what they used. On another thread, exit(0) is
+// the game's own reset (OSResetSystem: START + B + X held at the title): a quit as from START +
+// SELECT. Any other code is a fatal error (the disc layer's exit(1)); with no main loop to show it,
+// the process ends through _exit, past exit's handlers (as abort()).
+extern "C" void __real_exit(int code) __attribute__((noreturn));
+extern "C" void __wrap_exit(int code)
+{
+	u32 id = 0;
+	svcGetThreadId(&id, CUR_THREAD_HANDLE);
+	if (id != s_mainThreadId) {
+		if (code == 0 && s_mainLoopOn && !s_quitting && !s_halt) {
+			if (id == s_gameThreadId) s_gameStopped = 1;
+			safe_log("[3ds] exit(0) on thread %lu (the game's reset): quitting\n", (unsigned long)id);
+			s_quitAsked = 1;
+			sms3ds_park();
+		}
+		char cause[128];
+		snprintf(cause, sizeof cause, "exit(%d) on another thread (the log's\nlast lines say why).", code);
+		fatal_halt(cause);
+		_exit(code);
+	}
+	__real_exit(code);
 }
 
 // Quitting: libctru's last step (__libctru_exit, weak) unmaps the linear heap and the app heap,
@@ -1239,33 +1814,24 @@ static void status_thread(void*) {
 // was still in the log's buffer when the SD card was closed, and hidExit unmapped HID's shared
 // memory under the main loop, whose next hidScanInput faulted (crash dump 41, on the way back to
 // Delfino Plaza after Bianco Hills' first episode). Here the log is written first, with the
-// thread and the code addresses on its stack, and HID stays mapped (the process's end frees it).
-static u32 s_mainThreadId;
-extern "C" char __start__[], __exidx_start[];  // 3dsx.ld: code and read-only data
+// thread and the code addresses on its stack (fatal_halt), and HID stays mapped (the process's end
+// frees it).
 extern "C" void __appExit(void)
 {
 	u32 id = 0;
 	svcGetThreadId(&id, CUR_THREAD_HANDLE);
 	if (id != s_mainThreadId) {
-		fprintf(stderr, "[3ds] the process is ending from thread %lu, not the main thread (%lu): a fatal error there\n",
-		        (unsigned long)id, (unsigned long)s_mainThreadId);
-		// Words on this thread's stack that point into code or read-only data, nearest first: its
-		// callers among them (build/elf-archive's ELF, addr2line).
-		const u32* sp = (const u32*)__builtin_frame_address(0);
-		const u32 lo = (u32)(uintptr_t)__start__, hi = (u32)(uintptr_t)__exidx_start;
-		fprintf(stderr, "[3ds]   code addresses on its stack:");
-		for (int i = 0, shown = 0; i < 256 && shown < 40; i++)
-			if (sp[i] >= lo && sp[i] < hi && !(sp[i] & 3)) fprintf(stderr, " %08lx", (unsigned long)sp[i]), shown++;
-		fputc('\n', stderr);
-		dump_os_threads("at the fatal error");
+		fatal_halt("The game ended on another thread\n(_exit; the log's last lines say why).");
+		safe_log("[3ds] the process is ending from thread %lu, not the main thread (%lu)\n", (unsigned long)id,
+		         (unsigned long)s_mainThreadId);
 	}
 	// aptExit before the SD card is closed, so that the log says whether it returned (after a close
 	// from the HOME Menu the process did not end, somewhere past graphics).
-	fprintf(stderr, "[3ds] quit: aptExit\n");
-	flush_log();
+	safe_log("[3ds] quit: aptExit\n");
+	safe_commit();
 	aptExit();
-	fprintf(stderr, "[3ds] quit: aptExit returned; the SD card and the service manager next\n");
-	flush_log();
+	safe_log("[3ds] quit: aptExit returned; the SD card and the service manager next\n");
+	safe_commit();
 	archiveUnmountAll();
 	fsExit();
 	srvExit();
@@ -1331,12 +1897,165 @@ extern "C" void SMS3DS_MemReserveRestore(void)
 	if (s_memReserve) s_memReserveSpent = 0;
 }
 
+// --- the disc image, checked before the game starts ------------------------------------------------
+// An image cut short (a copy to the SD card that stopped part of the way) hung the game at the
+// Nintendo logo, waiting for a sound file past the image's end (issue #4: 1.2 of its 1.46 GB). Before
+// the game thread starts: is the file there, is it a GameCube disc, and Super Mario Sunshine's USA
+// version, does it reach the end of every file its file table lists, and can the SD card read that
+// end. If not, the bottom screen says what is wrong in place of starting the game. A CISO image is
+// only checked for its header (the disc layer reads it, block map and all).
+static uint32_t disc_be32(const unsigned char* p)
+{
+	return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+static const unsigned long long kDiscBytes = 1459978240ull;  // GMSE01, as Dolphin dumps it
+static bool disc_check(const char* path, char* msg, size_t n)
+{
+	const u64 t0 = osGetTime();
+	FILE* f = fopen(path, "rb");
+	if (!f) {
+		const int err = errno;
+		// Another image in the sms folder, under another name: said, to rename it (when the path is
+		// in that folder). The file itself listed there: it is there, but can't be opened.
+		const char* base = strrchr(path, '/');
+		base = base ? base + 1 : path;
+		const bool inSms = size_t(base - path) == strlen(SMS_DIR "/") && strncasecmp(path, SMS_DIR "/", base - path) == 0;
+		char other[64] = "";
+		bool there = false;
+		if (DIR* d = opendir(SMS_DIR)) {
+			while (struct dirent* e = readdir(d)) {
+				const size_t l = strlen(e->d_name);
+				if (e->d_name[0] == '.') continue;  // (macOS's ._ files beside a copied image, hidden files)
+				if (inSms && strcasecmp(e->d_name, base) == 0) {
+					there = true;
+					continue;
+				}
+				static const char* const kExt[] = {".iso", ".gcm", ".ciso", ".rvz", ".gcz", ".wia", ".nkit"};
+				for (const char* x : kExt)
+					if (l > strlen(x) && strcasecmp(e->d_name + l - strlen(x), x) == 0 && !other[0])
+						snprintf(other, sizeof other, "%.38s", e->d_name);
+			}
+			closedir(d);
+		}
+		fprintf(stderr, "[disc] %s %s (%s)%s%s\n", there ? "can't open the disc image" : "no disc image at", path, strerror(err),
+		        other[0] ? "; " SMS_DIR " has " : "", other);
+		if (there)
+			snprintf(msg, n, "The disc image is there, but can't be\nopened:\n%s\n(%.30s).\n\nCopy it to the SD card again.", path, strerror(err));
+		// (The path on a line of its own, with no full stop: sdmc:/sms/ and a 30-character name fill
+		// the 40 columns. A new name over 38 characters: the one in the path above.)
+		else if (other[0] && inSms)
+			snprintf(msg, n, "No disc image at\n%s\n\nThe sms folder has\n%s:\nif it is a plain .iso of Super Mario\nSunshine (USA, GMSE01), rename it%s%.38s%s", path,
+			         other, strlen(base) > 38 ? "\nas the path above names it." : "\n", strlen(base) > 38 ? "" : base, strlen(base) > 38 ? "" : ".");
+		else
+			snprintf(msg, n, "No disc image at\n%s\n\nCopy your own Super Mario Sunshine\n(USA, GMSE01) there: a plain .iso of\n1,459,978,240 bytes.", path);
+		return false;
+	}
+	struct stat st;
+	const unsigned long long size = fstat(fileno(f), &st) == 0 ? (unsigned long long)st.st_size : 0;
+	static unsigned char h[0x440];
+	const bool whole = fread(h, 1, sizeof h, f) == sizeof h;
+	const char* bad = nullptr;
+	char why[200] = "";
+	unsigned long long maxEnd = 0;
+	int files = 0, past = 0;
+	if (!whole) {
+		snprintf(why, sizeof why, "is too small to be a disc image\n(%llu bytes).", size);
+	} else if (memcmp(h, "CISO", 4) == 0) {
+		fprintf(stderr, "[disc] %s: a CISO image, %llu bytes (its files not checked)\n", path, size);
+		fclose(f);
+		return true;
+	} else if (!memcmp(h, "RVZ\x01", 4) || !memcmp(h, "WIA\x01", 4) || !memcmp(h, "\x01\xC0\x0B\xB1", 4)) {  // (GCZ: 0xB10BC001, little-endian)
+		snprintf(why, sizeof why, "is compressed (RVZ, WIA or GCZ),\nwhich the 3DS can't read. Convert it\nto a plain .iso in Dolphin (right-click\nthe game, Convert File...).");
+	} else if (disc_be32(h + 0x1C) != 0xC2339F3D) {
+		snprintf(why, sizeof why, "is not a GameCube disc image (a .zip\nor .7z? Extract the .iso from it).");
+	} else if (memcmp(h, "GMSE01", 6) != 0) {
+		if (memcmp(h, "GMS", 3) == 0 && h[4] == '0' && h[5] == '1')
+			snprintf(why, sizeof why, "is Super Mario Sunshine's %s\nversion (%.6s). This port needs the\nUSA one (GMSE01).",
+			         h[3] == 'P' ? "European" : h[3] == 'J' ? "Japanese" : "other", (const char*)h);
+		else
+			snprintf(why, sizeof why, "is another game (ID %.6s). This port\nneeds Super Mario Sunshine (USA,\nGMSE01).", (const char*)h);
+	} else {
+		if (h[7]) fprintf(stderr, "[disc] note: disc revision %u (the port is made for revision 0)\n", h[7]);
+		if (!memcmp(h + 0x200, "NKIT", 4)) fprintf(stderr, "[disc] note: an NKit image (a plain .iso is safer)\n");
+		const uint32_t fstOff = disc_be32(h + 0x424), fstSize = disc_be32(h + 0x428);
+		unsigned char* fst = nullptr;
+		if (fstSize < 12 || fstSize > (4u << 20) || (unsigned long long)fstOff + fstSize > size) {
+			snprintf(why, sizeof why, "is cut short or damaged: its file\ntable is past its end (at byte\n%lu of %llu).",
+			         (unsigned long)fstOff, size);
+		} else if (!(fst = (unsigned char*)malloc(fstSize)) || fseek(f, (long)fstOff, SEEK_SET) != 0 ||
+		           fread(fst, 1, fstSize, f) != fstSize) {
+			snprintf(why, sizeof why, "could not be read: the SD card gave\nno file table at byte %lu.", (unsigned long)fstOff);
+			bad = "read";
+		} else {
+			const uint32_t count = disc_be32(fst + 8);
+			if (!count || count > fstSize / 12) {
+				snprintf(why, sizeof why, "is damaged: its file table says\n%lu files.", (unsigned long)count);
+			} else {
+				maxEnd = (unsigned long long)fstOff + fstSize;
+				for (uint32_t i = 1; i < count; i++) {
+					const unsigned char* e = fst + i * 12;
+					if (e[0]) continue;  // a directory
+					const unsigned long long end = (unsigned long long)disc_be32(e + 4) + disc_be32(e + 8);
+					files++;
+					if (end > size) past++;
+					if (end > maxEnd) maxEnd = end;
+				}
+				if (past) {
+					char sz[24];  // (with thousands separators)
+					snprintf(sz, sizeof sz, "%llu", size);
+					char sep[32];
+					const int digits = (int)strlen(sz);
+					int o = 0;
+					for (int i = 0; i < digits; i++) {
+						if (i && (digits - i) % 3 == 0) sep[o++] = ',';
+						sep[o++] = sz[i];
+					}
+					sep[o] = 0;
+					snprintf(why, sizeof why, "is cut short: %s bytes, and\n%d of the game's %d files end past\nthat. Copy it to the SD card again:\na good copy is 1,459,978,240 bytes.",
+					         sep, past, files);
+				}
+			}
+		}
+		free(fst);
+		// The image's last 64 KB that a file uses, read as the game will: a card that cannot read
+		// them is said here, not as a hang at the logo.
+		if (!why[0]) {
+			static unsigned char end[64 << 10];
+			const unsigned long long at = maxEnd > sizeof end ? maxEnd - sizeof end : 0;
+			const u64 r0 = osGetTime();
+			if (fseek(f, (long)at, SEEK_SET) != 0 || fread(end, 1, (size_t)(maxEnd - at), f) != maxEnd - at) {
+				snprintf(why, sizeof why, "could not be read to its end (byte\n%llu): the copy on the SD card is\ndamaged, or the card is. Copy it again.", maxEnd);
+				bad = "read";
+			} else {
+				fprintf(stderr, "[disc] %s: GMSE01 revision %u, %llu bytes, %d files to byte %llu; its end read in %lu ms\n", path,
+				        h[7], size, files, maxEnd, (unsigned long)(osGetTime() - r0));
+				if (size != kDiscBytes)
+					fprintf(stderr, "[disc] note: %llu bytes, not the usual %llu (a trimmed dump?); every file is inside it\n", size,
+					        kDiscBytes);
+			}
+		}
+	}
+	fclose(f);
+	if (why[0]) {
+		char line[sizeof why];
+		for (size_t i = 0; i < sizeof why; i++) line[i] = why[i] == '\n' ? ' ' : why[i];
+		fprintf(stderr, "[disc] %s %s%s\n", path, line, bad ? " (a read failed)" : "");
+		snprintf(msg, n, "%s\n%s", path, why);
+		return false;
+	}
+	fprintf(stderr, "[disc] checked in %lu ms\n", (unsigned long)(osGetTime() - t0));
+	return true;
+}
+
 int main()
 {
 	std::set_new_handler(out_of_memory);
 	s_memReserve = malloc(kMemReserve);
 	s_launchMs = osGetTime();
 	svcGetThreadId(&s_mainThreadId, CUR_THREAD_HANDLE);  // (__appExit: who ended the process)
+	// Fatal errors said on the bottom screen (fatal_halt): abort() and exit() (above), an uncaught
+	// exception.
+	std::set_terminate(on_terminate);
 	osSetSpeedupEnable(true);
 	gfxInitDefault();
 	// The top screen belongs to the renderer (platform/3ds/pica, citro3d on the game thread);
@@ -1348,9 +2067,11 @@ int main()
 	remove(SMS_DIR "/log-prev.txt");
 	rename(LOG_PATH, SMS_DIR "/log-prev.txt");
 	log_start();
-	// A 64 KB buffer, handed on once a second by the main loop (flush_log). Unbuffered, every line
-	// was its own write: slow, and garbled when threads wrote at once. A crash loses at most the
-	// last second (Luma's crash dump has the rest).
+	// A 64 KB buffer, moved into the log's ring once a second (log_flush_routine) and committed by
+	// its writer once a second. Unbuffered, every line was its own write: slow, and garbled when
+	// threads wrote at once. A crash loses about the last 2 s (on a slow card, up to about 12 s and
+	// two commits' own seconds: log_writer); Luma's crash dump has the rest. A fatal error loses nothing
+	// logged before it, unless the ring was full (fatal_halt commits it all, on its own thread).
 	static char logBuf[64 << 10];
 	setvbuf(stderr, logBuf, _IOFBF, sizeof logBuf);
 
@@ -1571,11 +2292,48 @@ int main()
 		if (setting_value(SMS_DIR "/autorun.txt", "game_thread_core", v, sizeof v)) s_gameCore = atoi(v);
 		if (setting_value(SMS_DIR "/autorun.txt", "gx_thread_core", v, sizeof v)) pica_gx_core = atoi(v);
 	}
+	// The disc image checked before the game starts (disc_check). A failure is said on the bottom
+	// screen by the main loop, and the game thread never starts. (disc_image, autorun.txt's first, as
+	// sms-pc-port's setting of that name, SMS_DISC_IMAGE too, read as it reads them: another image; a
+	// name without a folder is in sdmc:/sms, the game's folder. The game thread hands the disc layer
+	// this path, so the image checked is the one it reads.)
+	const char* discFrom = nullptr;
+	{
+		char v[sizeof s_discPath - sizeof SMS_DIR];  // (room for the folder before it)
+		if (setting_line(SMS_DIR "/autorun.txt", "disc_image", "SMS_DISC_IMAGE", v, sizeof v))
+			discFrom = "autorun.txt";
+		else if (setting_line(SMS_DIR "/settings.txt", "disc_image", "SMS_DISC_IMAGE", v, sizeof v))
+			discFrom = "settings.txt";
+		if (discFrom) {
+			// A name in quotes, as for a name with spaces elsewhere: the quotes are no part of it (FAT
+			// names can't have "). (sms-pc-port keeps them; the game thread hands this path on.)
+			char* name = v;
+			const size_t l = strlen(v);
+			if (l >= 2 && (v[0] == '"' || v[0] == '\'') && v[l - 1] == v[0]) v[l - 1] = 0, name = v + 1;
+			if (!*name) {  // ("": none given, as an empty value)
+				fprintf(stderr, "[disc] %s's disc_image is empty: %s\n", discFrom, s_discPath);
+				discFrom = nullptr;
+			} else {
+				snprintf(s_discPath, sizeof s_discPath, "%s%s", strchr(name, ':') || name[0] == '/' ? "" : SMS_DIR "/", name);
+				fprintf(stderr, "[disc] the disc image from %s's disc_image: %s\n", discFrom, s_discPath);
+			}
+		}
+	}
+	if (gpuOk && !disc_check(s_discPath, s_haltCause, sizeof s_haltCause)) {
+		s_haltDisc = true;
+		s_halt = 1;
+		if (discFrom) {
+			const size_t l = strlen(s_haltCause);
+			snprintf(s_haltCause + l, sizeof s_haltCause - l, "\n\n(disc_image in %s)", discFrom);
+		}
+	}
+	flush_log();
+	s_mainLoopOn = true;  // (before the game thread: an error at its start waits for the loop below)
 	pthread_attr_t attr;
 	pthread_attr_init(&attr);
 	pthread_attr_setstacksize(&attr, 4u << 20);  // the game's call chains are deep
 	pthread_t th;
-	if (!gpuOk) {
+	if (!gpuOk || s_halt) {
 	} else if (s_gameCore >= 0) {
 		if (!threadCreate([](void* a) { game_thread(a); }, NULL, 4u << 20, 0x3F, s_gameCore, true)) {
 			printf("cannot start the game thread\n");
@@ -1591,15 +2349,39 @@ int main()
 	pthread_attr_destroy(&attr);
 	// Status text on core 1 (the system core lends apps up to 80% when asked), below everything
 	// else there; on the game's core only when core 1 is not available.
-	if (R_SUCCEEDED(APT_SetAppCpuTimeLimit(80)))
+	if (!s_halt && R_SUCCEEDED(APT_SetAppCpuTimeLimit(80)))
 		s_statusThread = threadCreate(status_thread, NULL, 32u << 10, 0x3F, 1, false);
 	fprintf(stderr, "[3ds] status screen %s\n", s_statusThread ? "redrawn on core 1" : "redrawn on the game's core");
 
 	while (aptMainLoop()) {
+		// A fatal error on another thread (fatal_halt) or the disc check's: said on the bottom screen
+		// until START, then the quit.
+		s_mainBeat++;
+		int asked = 1;
+		if (s_halt == 1 && __atomic_compare_exchange_n(&s_halt, &asked, 2, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+			halt_screen();
+			break;
+		}
+		if (s_quitAsked) break;  // exit(0) on another thread (the game's reset): a quit
+		// Back from the HOME Menu or sleep (the loop was away over a second): the frame and logo
+		// watchdogs start again, so that the time away is not taken for a hitch.
+		static u64 lastPassMs;
+		const u64 passMs = svcGetSystemTick() / (SYSCLOCK_ARM11 / 1000);
+		const u64 awayMs = lastPassMs && passMs - lastPassMs > 1000 ? passMs - lastPassMs : 0;
+		const bool away = awayMs != 0;
+		lastPassMs = passMs;
 		// Edges are detected on the held state (the game's PADRead once scanned HID too, consuming
 		// presses before hidKeysDown() saw them). START alone is the game's Start button, so quitting
 		// needs START+SELECT.
 		hidScanInput();
+		// A fatal error on another thread, being logged (seconds on a slow card) before it is handed
+		// over: the loop only goes round, and START+SELECT still quits. The debug keys, the autorun.txt
+		// timers and the status redraw below write to stderr, whose lock the stopped thread may hold.
+		if (s_fatalThread) {
+			if ((hidKeysHeld() & (KEY_START | KEY_SELECT)) == (KEY_START | KEY_SELECT)) break;
+			gspWaitForVBlank();
+			continue;
+		}
 		if (s_nPress || s_nShot || s_traceAt >= 0.0f || s_goopDumpAt >= 0.0f || s_cpuPathAt >= 0.0f || s_nNewStage ||
 		    s_tpNext < s_nTp || s_j3dOffAt >= 0.0f || s_cullOffAt >= 0.0f || s_coloursAt[0] >= 0.0f || s_coloursAt[1] >= 0.0f) {  // autorun.txt timed keys
 			const float t = float(osGetTime() - s_launchMs) / 1000.0f;
@@ -1616,18 +2398,18 @@ int main()
 			if (s_j3dOffAt >= 0.0f && t >= s_j3dOffAt) {
 				GXPC_SetNativeJ3DMode(0);
 				s_j3dOffAt = -1.0f;
-				fprintf(stderr, "[3ds] autorun: native J3D off (native_j3d_off_at)\n");
+				sms3ds_logf("[3ds] autorun: native J3D off (native_j3d_off_at)\n");
 			}
 			if (s_cullOffAt >= 0.0f && t >= s_cullOffAt) {
 				GXPC_CullOff = 1;
 				s_cullOffAt = -1.0f;
-				fprintf(stderr, "[3ds] autorun: off-screen culling off (cull_off_at)\n");
+				sms3ds_logf("[3ds] autorun: off-screen culling off (cull_off_at)\n");
 			}
 			for (int c = 0; c < 2; c++)
 				if (s_coloursAt[c] >= 0.0f && t >= s_coloursAt[c]) {
 					GX3DS_SetDebugColors(s_coloursMode[c]);
 					s_coloursAt[c] = -1.0f;
-					fprintf(stderr, "[3ds] autorun: colours mode %d (colours_at)\n", s_coloursMode[c]);
+					sms3ds_logf("[3ds] autorun: colours mode %d (colours_at)\n", s_coloursMode[c]);
 				}
 			if (s_memTestAt >= 0.0f && t >= s_memTestAt) {
 				s_memTestAt = -1.0f;
@@ -1637,7 +2419,7 @@ int main()
 				int n = 0;
 				while (n < 128 && !s_memReserveSpent) blocks[n++] = new (std::nothrow) char[1u << 20];
 				for (int i = 0; i < n; i++) delete[] blocks[i];
-				fprintf(stderr, "[mem] test: %d MB taken before the heap ran out, given back\n", n);
+				sms3ds_logf("[mem] test: %d MB taken before the heap ran out, given back\n", n);
 			}
 			if (s_traceAt >= 0.0f && t >= s_traceAt) {
 				GX3DS_TraceNextFrame();
@@ -1689,18 +2471,18 @@ int main()
 					timelineState = 2;
 				}
 				if (s_quitAfter > 0 && playSecs >= (unsigned)s_quitAfter) {
-					fprintf(stderr, "[3ds] autorun: %u s of free play, quitting\n", playSecs);
+					sms3ds_logf("[3ds] autorun: %u s of free play, quitting\n", playSecs);
 					break;
 				}
 				if (s_profAuto > 0 && !autoStarted) {
 					autoSecs = freePlay ? autoSecs + 1 : 0;
 					if (autoSecs >= (unsigned)s_profAuto) {
 						autoStarted = true;
-						fprintf(stderr, "[3ds] autorun: the low touch's run starts after %u s of gameplay\n", autoSecs);
+						sms3ds_logf("[3ds] autorun: the low touch's run starts after %u s of gameplay\n", autoSecs);
 						SMS3DS_ProfRequestGame();
 					}
 				} else if (s_profAutoQuit && SMS3DS_ProfRunsDone) {  // also after a run started by touch
-					fprintf(stderr, "[3ds] autorun: the run is done, quitting\n");
+					sms3ds_logf("[3ds] autorun: the run is done, quitting\n");
 					break;
 				}
 			}
@@ -1717,7 +2499,7 @@ int main()
 				GX3DS_SetDebugColors((GX3DS_GetDebugColors() + 1) % 4);
 			} else {
 				pad3ds_soft_r = !pad3ds_soft_r;
-				fprintf(stderr, "[pad] R: %s press (SELECT)\n", pad3ds_soft_r ? "soft" : "hard");
+				sms3ds_logf("[pad] R: %s press (SELECT)\n", pad3ds_soft_r ? "soft" : "hard");
 			}
 		}
 		// Debug input stays on the touch screen, which the game does not use (its buttons all
@@ -1726,7 +2508,7 @@ int main()
 		if ((pressed & KEY_TOUCH) && s_debugInput) {
 			touchPosition tp;
 			hidTouchRead(&tp);
-			fprintf(stderr, "[touch] %d,%d: %s\n", tp.px, tp.py,
+			sms3ds_logf("[touch] %d,%d: %s\n", tp.px, tp.py,
 			        tp.py < 120 ? "top half (view)" : tp.px < 107 ? "bottom left (trace)" :
 			        tp.px < 213 ? "bottom middle (GPU transform)" :
 			        tp.py < 180 ? "bottom right (profile run)" : "bottom right, low (game thread by object)");
@@ -1743,9 +2525,9 @@ int main()
 		}
 		uint32_t s[7];
 		GX3DS_GetStats(s);
-		if (g_phase == 2) {
-			log_scene(s[0], s[1]);
-			check_stall(s[0], s[1]);
+		if (g_phase == 2 && !s_fatalThread) {  // (after a fatal error, nothing that can wait on the card)
+			log_scene(s[0], s[1], away);
+			check_stall(s[0], s[1], awayMs);
 		}
 		// The status text is redrawn twice a second, not every vblank: this thread shares the
 		// game thread's core, and redrawing it 60 times a second took a large share of the
@@ -1761,7 +2543,7 @@ int main()
 		static u64 lastFlush;
 		if (osGetTime() - lastFlush >= 1000) {
 			lastFlush = osGetTime();
-			flush_log();
+			if (!s_fatalThread) log_flush_routine();  // (stderr's lock: a stopped thread can hold it)
 		}
 		gspWaitForVBlank();
 	}
@@ -1769,16 +2551,21 @@ int main()
 	// Closed from the HOME Menu the app is still suspended here, and every wait below is bounded: an
 	// unbounded one kept the process from ending, and the next app the HOME Menu started had a black
 	// screen until the console was turned off. Each step is logged as it ends, to tell which one.
+	s_quitting = true;  // (a fatal error from now on waits for the end: fatal_halt)
+	s_mainLoopOn = false;
 	const bool homeClose = aptShouldClose();
 	s_logInPlace = true;  // the quit's lines written as they come (the writer parks with the rest)
-	fprintf(stderr, "[3ds] exiting (%s)\n", homeClose ? "closed from the HOME Menu" : "START+SELECT or autorun");
-	flush_log();
+	// (Its lines through safe_log: after a fatal error a stopped thread may hold stderr's lock.)
+	safe_log("[3ds] exiting (%s)\n", homeClose ? "closed from the HOME Menu" : s_halt == 2 ? "after the error screen"
+	                                  : s_quitAsked ? "the game asked to quit: exit(0)" : "START+SELECT or autorun");
+	safe_commit();
 	if (s_statusThread) {
 		s_statusRun = false;
 		if (R_SUCCEEDED(threadJoin(s_statusThread, 1000000000ull)))  // at most 1 s
 			threadFree(s_statusThread);
 		else
-			fprintf(stderr, "[3ds] quit: the status thread did not stop within 1 s\n");
+			safe_log("[3ds] quit: the status thread did not stop within 1 s\n");
+		s_statusThread = nullptr;
 	}
 	// The game thread may be mid-frame: stop it submitting GPU work and let what is in flight
 	// finish, so gfxExit does not free the screens under a running display transfer (a quit
@@ -1786,9 +2573,10 @@ int main()
 	// Park the game thread at its next PADRead (once a frame; a slow frame is ~200 ms), so it is not
 	// running game or GX code while the services and the heap go away.
 	pad3ds_quit = 1;
-	for (int i = 0; i < 40 && !pad3ds_parked; i++) svcSleepThread(10000000LL);  // at most 400 ms
-	fprintf(stderr, "[3ds] quit: the game thread %s\n", pad3ds_parked ? "stopped at PADRead" : "still out after 400 ms (blocked)");
-	flush_log();
+	for (int i = 0; i < 40 && !pad3ds_parked && !s_gameStopped && !s_haltDisc; i++) svcSleepThread(10000000LL);  // at most 400 ms
+	safe_log("[3ds] quit: the game thread %s\n", s_haltDisc ? "never started (the disc image)" : s_gameStopped ? "stopped where it ended"
+	                                            : pad3ds_parked ? "stopped at PADRead" : "still out after 400 ms (blocked)");
+	safe_commit();
 	// From here the threads that wake up on their own (the render thread's GPU waits, the retrace
 	// timer) park in the kernel: as a .cia the system can take the process's memory away before
 	// svcExitProcess stops them (crash dump 49). Parked, none runs again.
@@ -1796,14 +2584,13 @@ int main()
 	pica_request_stop();
 	SMS3DS_AudioExit();  // the DSP stops playing what it was given
 	svcSleepThread(100000000LL);
-	fprintf(stderr, "[3ds] ending: %d threads parked (the game thread, then any that woke on their own)\n",
-	        sms3ds_parked_threads);
-	flush_log();
+	safe_log("[3ds] ending: %d threads parked (the game thread, then any that woke on their own)\n", sms3ds_parked_threads);
+	safe_commit();
 	// _exit, not a return from main: exit's atexit handlers and static destructors can wait on
 	// the game thread (its locks, its emulated OS), and a stuck game thread then kept the
 	// console from quitting. _exit still runs libctru's service cleanup.
 	gfxExit();
-	fprintf(stderr, "[3ds] quit: graphics stopped; the services next, then the process ends\n");
-	flush_log();
+	safe_log("[3ds] quit: graphics stopped; the services next, then the process ends\n");
+	safe_commit();
 	_exit(0);
 }

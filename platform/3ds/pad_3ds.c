@@ -1,6 +1,8 @@
 #include "pad_3ds.h"
 #include <3ds.h>
 #include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <string.h>
 
 /* A stick on the GameCube's scale (the Circle Pad and the C-stick report about -156..156, the
@@ -111,6 +113,15 @@ void sms3ds_wait_resumed(void)
 {
 	while (sms3ds_suspended && !pad3ds_quit && !sms3ds_ending && s_resumedReady)
 		LightEvent_WaitTimeout(&s_resumed, 100000000LL);
+}
+
+/* main.cpp's takes its place in the game (pad_3ds.h); this one is for builds without it */
+__attribute__((weak)) void sms3ds_logf(const char* fmt, ...)
+{
+	va_list ap;
+	va_start(ap, fmt);
+	vfprintf(stderr, fmt, ap);
+	va_end(ap);
 }
 
 void sms3ds_park(void)

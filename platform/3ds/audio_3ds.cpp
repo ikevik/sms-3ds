@@ -27,6 +27,7 @@
 #include <string.h>
 
 #include "audio/dsp_mixer.h"
+#include "pad_3ds.h"  // sms3ds_logf
 #if defined(__arm__) && __ARM_ARCH >= 6
 #include <arm_acle.h>
 #endif
@@ -1568,7 +1569,7 @@ void SMS3DS_AudioExit(void)
 	} else if (R_SUCCEEDED(threadJoin(t, 500000000ull))) {
 		threadFree(t);
 	} else {
-		fprintf(stderr, "[audio] ndspExit still waiting after 0.5 s: the DSP left to the process's end\n");
+		sms3ds_logf("[audio] ndspExit still waiting after 0.5 s: the DSP left to the process's end\n");  // (pad_3ds.h)
 	}
 }
 

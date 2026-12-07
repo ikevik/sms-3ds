@@ -69,6 +69,10 @@ extern volatile int sms3ds_suspended;
 void sms3ds_set_suspended(int on);
 // Waits while the app is suspended (in steps of 100 ms), and returns once it is back or quitting.
 void sms3ds_wait_resumed(void);
+// A log line (as fprintf(stderr, ...)) for code that can run after a fatal error, when a thread that
+// stopped for good can hold stderr's lock: main.cpp's then waits for it at most 200 ms, once, and
+// puts the line in the log's ring itself (the error screen and the quit never hang on it).
+void sms3ds_logf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 
 // Mapping:
 //   Circle Pad -> main stick        C-stick (New 3DS) -> C-stick

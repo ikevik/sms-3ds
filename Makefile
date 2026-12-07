@@ -78,6 +78,8 @@ ifeq ($(MODE),game)
 SMSLIBS  := -Wl,--wrap=__sms_game_new -Wl,--wrap=__sms_game_new_array
 # Movie frames decode on core 2 (platform/3ds/thp_3ds.cpp).
 SMSLIBS  += -Wl,--wrap=THPVideoDecode
+# exit() on another thread said on the bottom screen before exit's handlers run (source_game/main.cpp).
+SMSLIBS  += -Wl,--wrap=exit
 # Before the game rewrites a display list in place, wait while the GX thread has yet to read it
 # (platform/3ds/gx/gx3ds_backend.cpp).
 SMSLIBS  += -Wl,--wrap=GDInitGDLObj

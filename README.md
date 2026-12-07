@@ -64,6 +64,19 @@ It writes `output/sms3ds.cia` and `output/sd-card/` (the same SD files as above,
 the same icon). Copy `sms3ds.cia` to `SD:/cias/`, then in FBI choose SD → cias → sms3ds.cia →
 Install CIA. Please don't share the built `.cia`: it carries art and music from your disc.
 
+### If it doesn't start
+
+- **"The disc image can't be used":** the game checks `SD:/sms/GMSE01.iso` before it starts, and
+  the message says what is wrong. It must be the USA disc (GMSE01); a plain `.iso` of
+  1,459,978,240 bytes is the safe choice. An image cut short by a copy that stopped part of the way
+  is the usual cause: copy it to the SD card again and check that the size matches.
+- **Stuck at the Nintendo logo:** after 30 s the bottom screen says so. The image passed the check
+  but is damaged inside, or the SD card stopped answering: copy the image again, or try another
+  card.
+- **"The game stopped" on the bottom screen:** a fatal error. Copy `SD:/sms/log.txt` off the card
+  before starting the game again (the next start keeps it as `log-prev.txt`, and the one after
+  that replaces it), and attach it to an issue.
+
 ## Controls
 
 | 3DS | Game |
