@@ -695,6 +695,11 @@ static const char kDefaultSettings[] =
     "# reads centred, for pads that don't rest exactly in the middle. Raise it if Mario drifts; 0: none.\n"
     "stick_deadzone = 15\n"
     "\n"
+    "# The C-stick's camera turned the other way round: left and right (camera_invert_x = on), up and\n"
+    "# down (camera_invert_y = on). Off: as on the GameCube.\n"
+    "camera_invert_x = off\n"
+    "camera_invert_y = off\n"
+    "\n"
     "# What touching the bottom right of the bottom screen low down runs (debug_input = on): the game\n"
     "# thread's steps (steps) or the game thread by object (objects). Higher up it starts the whole\n"
     "# profile run.\n"
@@ -1382,9 +1387,18 @@ int main()
 			const int dz = atoi(v);
 			pad3ds_stick_deadzone = dz < 0 ? 0 : dz > 100 ? 100 : dz;
 		}
+		// (autorun.txt's, for an unattended run, before settings.txt's)
+		pad3ds_invert_cx = (setting_value(SMS_DIR "/autorun.txt", "camera_invert_x", v, sizeof v) ||
+		                    setting_value(SMS_DIR "/settings.txt", "camera_invert_x", v, sizeof v)) &&
+		                   strcmp(v, "on") == 0;
+		pad3ds_invert_cy = (setting_value(SMS_DIR "/autorun.txt", "camera_invert_y", v, sizeof v) ||
+		                    setting_value(SMS_DIR "/settings.txt", "camera_invert_y", v, sizeof v)) &&
+		                   strcmp(v, "on") == 0;
 	}
-	fprintf(stderr, "[3ds] ZR: %s (zr_press); stick dead zone %d of 156 (stick_deadzone)\n",
-	        pad3ds_zr_opposite ? "the opposite of R" : "the soft press", pad3ds_stick_deadzone);
+	fprintf(stderr, "[3ds] ZR: %s (zr_press); stick dead zone %d of 156 (stick_deadzone); C-stick camera %s horizontally, %s "
+	        "vertically (camera_invert_x, camera_invert_y)\n",
+	        pad3ds_zr_opposite ? "the opposite of R" : "the soft press", pad3ds_stick_deadzone,
+	        pad3ds_invert_cx ? "inverted" : "as the GameCube", pad3ds_invert_cy ? "inverted" : "as the GameCube");
 	printf("log: %s\nSELECT: R soft/hard, START+SELECT: exit\n", LOG_PATH);
 	if (s_debugInput) printf("L+SELECT = colours\ntouch: top=view  bottom: L=trace M=GPU R=profile\n");
 

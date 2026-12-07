@@ -43,6 +43,9 @@ extern volatile int pad3ds_zr_opposite;
 // The sticks' dead zone, in their raw units of about 156 to the edge (settings.txt stick_deadzone;
 // 15 unless it says otherwise): within it a stick reads centred.
 extern volatile int pad3ds_stick_deadzone;
+// The C-stick's camera turned the other way: horizontally (settings.txt camera_invert_x = on) and
+// vertically (camera_invert_y = on), as sms-pc-port's keys of those names. Off: the GameCube's way.
+extern volatile int pad3ds_invert_cx, pad3ds_invert_cy;
 // Set by the main thread when quitting: the game thread stops at its next PADRead.
 extern volatile int pad3ds_quit;
 // Called by the game thread at each PADRead, at the start of its frame and before the frame's

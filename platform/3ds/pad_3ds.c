@@ -9,6 +9,7 @@
  * it reads centred; past it the rest of the travel is spread over the whole range, so all the way
  * still reads all the way. Measured as a radius, so that diagonals keep their direction. */
 volatile int pad3ds_stick_deadzone = 15;
+volatile int pad3ds_invert_cx, pad3ds_invert_cy;
 static void scale_stick(int dx, int dy, int8_t* ox, int8_t* oy)
 {
 	const float full = 156.0f, dz = (float)pad3ds_stick_deadzone;
@@ -71,6 +72,11 @@ static void read_now(Pad3DSStatus* out)
 	if (sc & KEY_CSTICK_LEFT)  out->substickX = -72;
 	if (sc & KEY_CSTICK_UP)    out->substickY = 72;
 	if (sc & KEY_CSTICK_DOWN)  out->substickY = -72;
+
+	/* settings.txt camera_invert_x / camera_invert_y: the C-stick read the other way round (scripted
+	 * pushes too, so that an autorun.txt run shows the setting) */
+	if (pad3ds_invert_cx) out->substickX = (int8_t)-out->substickX;
+	if (pad3ds_invert_cy) out->substickY = (int8_t)-out->substickY;
 }
 
 /* The main thread reads the buttons (pad3ds_poll, after its hidScanInput) and the game thread takes

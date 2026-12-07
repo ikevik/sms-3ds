@@ -94,6 +94,8 @@ The ones a player may want:
 - `zr_press`: `soft` (ZR is always the soft press) or `opposite` (ZR is whichever press R isn't).
 - `stick_deadzone`: how far a stick must move before it counts (15 of about 156); raise it if
   Mario drifts.
+- `camera_invert_x = on`, `camera_invert_y = on`: the C-stick turns the camera the other way round,
+  left and right or up and down.
 - `debug_input = on`: the port's debug and test controls (the touch screen, L + SELECT, buttons
   held at launch). Off by default.
 

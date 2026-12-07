@@ -119,6 +119,11 @@ zr_press = soft
 # reads centred, for pads that don't rest exactly in the middle. Raise it if Mario drifts; 0: none.
 stick_deadzone = 15
 
+# The C-stick's camera turned the other way round: left and right (camera_invert_x = on), up and
+# down (camera_invert_y = on). Off: as on the GameCube.
+camera_invert_x = off
+camera_invert_y = off
+
 # What touching the bottom right of the bottom screen low down runs (debug_input = on): the game
 # thread's steps (steps) or the game thread by object (objects). Higher up it starts the whole
 # profile run.
