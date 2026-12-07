@@ -2469,11 +2469,15 @@ typedef struct {
 	float wx, wy, ww, wh; /* the texture's EFB window (its latest copy's) */
 	uint8_t* buf;
 } Readback;
-#define MAX_READBACK 8
+/* Readbacks a frame: one per goop map copied (and a peek or a Z copy). Noki Bay's first episode
+ * copies ten maps a frame, its two floors last; with room for eight those were never read back, so
+ * the goop drew cleaned (from the copies) while the game, reading memory, still found it there:
+ * Mario slipped and the goop still spawned enemies. (From SalvieMundi/sms-3ds@955dc1d.) */
+#define MAX_READBACK 32
 /* Asked for this frame, queued with the frame the GPU runs, arrived (to convert) */
 static Readback s_rbCur[MAX_READBACK], s_rbRun[MAX_READBACK], s_rbArrived[MAX_READBACK];
 static int s_nrbCur, s_nrbRun, s_nrbArrived;
-static uint32_t s_rbDone, s_rbSkipped;
+static uint32_t s_rbDone, s_rbSkipped, s_rbFullSaid;
 
 void pica_efb_readback(PicaTex* t, void* dest, int dw, int dh, int tilesPerRow, int chan, float x, float y, float w,
                        float h)
@@ -2488,7 +2492,10 @@ void pica_efb_readback(PicaTex* t, void* dest, int dw, int dh, int tilesPerRow, 
 	for (int i = 0; i < s_nrbCur; i++)
 		if (s_rbCur[i].dest == dest) r = &s_rbCur[i];
 	if (!r) {
-		if (s_nrbCur == MAX_READBACK) return;
+		if (s_nrbCur == MAX_READBACK) {
+			if (!s_rbFullSaid++) fprintf(stderr, "[pica] more than %d EFB copy readbacks in a frame: the rest skipped\n", MAX_READBACK);
+			return;
+		}
 		r = &s_rbCur[s_nrbCur++];
 	}
 	r->tex = t;
@@ -2519,13 +2526,27 @@ static void readback_queue(void)
 		s_nrbCur = s_nrbRun = 0;
 		return;
 	}
+	/* Each readback is a GX command in this frame's queue (OVL_ENTRIES), with the frame's transfer to
+	 * the screen still to come: texture uploads may have filled it to OVL_COPY_LIMIT, and a full queue
+	 * is a panic in libctru (gxCmdQueueAdd). Past its room, or with no linear memory for the copy, a
+	 * readback is skipped (said once each). */
+	const gxCmdQueue_s* q = &s_ovq[s_ovb];
+	static uint32_t saidRoom, saidMem;
 	for (int i = 0; i < s_nrbCur; i++) {
 		Readback* r = &s_rbCur[i];
+		r->buf = NULL;
+		if (q->numEntries + 2u > q->maxEntries) {
+			if (!saidRoom++) fprintf(stderr, "[pica] the GX queue is full: %d of %d EFB copy readbacks skipped this frame\n", s_nrbCur - i, s_nrbCur);
+			continue;
+		}
 		const uint32_t size = (uint32_t)r->tw * r->th * 4;
 		LIN_LOCK();
 		r->buf = (uint8_t*)linearAlloc(size);
 		LIN_UNLOCK();
-		if (!r->buf) continue;
+		if (!r->buf) {
+			if (!saidMem++) fprintf(stderr, "[pica] no linear memory for a %lu KB EFB copy readback: skipped\n", (unsigned long)(size >> 10));
+			continue;
+		}
 		/* Without the whole-heap flush, lines the CPU left dirty here could be written back over
 		 * what the GPU copies in. */
 		if (!s_heapFlush) cache_invalidate(r->buf, size);
