@@ -36,6 +36,23 @@ It writes output/sms3ds.cia and output/sd-card/, the same SD files as above with
 the same icon. Install sms3ds.cia with FBI. Please don't share the built .cia: it carries art
 and music from your disc.
 
+If it doesn't start, or it crashes
+----------------------------------
+- "The disc image can't be used": the game checks SD:/sms/GMSE01.iso before it starts, and the
+  bottom screen says what is wrong. It must be the USA disc (GMSE01); a plain .iso of
+  1,459,978,240 bytes is the safe choice. If the screen says the image is cut short, check the
+  one on your computer: if that one is the right size, copy it to the SD card again; if not, dump
+  the disc again. A compressed image (.rvz, .wia, .gcz) converts to a plain .iso in Dolphin.
+- Black screen after the Nintendo logo: after 30 seconds the bottom screen says "Stuck at the
+  logo?". The image passed the check but is damaged inside, or the SD card stopped answering:
+  copy the image again, or try another card.
+- "The game stopped" on the bottom screen: a fatal error. Copy SD:/sms/log.txt off the card
+  before starting the game again (the next start keeps it as log-prev.txt, and the one after that
+  replaces it), and attach it to an issue (https://github.com/ikevik/sms-3ds/issues).
+- Luma3DS's "An exception occurred" screen: a crash the game couldn't catch. Attach
+  SD:/sms/log.txt (or log-prev.txt if the game has been started again since) and the crash dump
+  the screen names (in SD:/luma/dumps/arm11/) to an issue.
+
 Playing
 -------
 - The buttons are the GameCube controller's: the Circle Pad is the stick, the C-Stick moves the
@@ -45,6 +62,9 @@ Playing
   switches it back; the bottom screen shows which, and settings.txt's r_press sets the one R
   starts with. With zr_press = opposite, ZR is whichever press R isn't.
 - If Mario drifts without you touching the Circle Pad, raise settings.txt's stick_deadzone.
+- To turn the C-Stick's camera the other way, set settings.txt's camera_invert_x (left and right)
+  or camera_invert_y (up and down) to on. A settings.txt from an earlier release doesn't have
+  them: add the lines, as "camera_invert_x = on".
 - START + SELECT quits.
 - Saves go to SD:/sms/card-a/, and the log of the last run to SD:/sms/log.txt.
 - settings.txt is read at start; each setting there has a comment saying what it does.
@@ -67,10 +87,11 @@ Built from, or with code from:
   is built from.
 - chasem-dev/sms-pc-port (https://github.com/chasem-dev/sms-pc-port): the native PC port this one
   is built on.
-- chasem-dev/sms-switch (https://github.com/chasem-dev/sms-switch): shim headers and the layout of
-  a console port.
+- chasem-dev/sms-switch (no longer public): shim headers and the layout of a console port.
 - chasem-dev/sms-launcher (https://github.com/chasem-dev/sms-launcher): the bring-your-own-disc
   model.
+- SalvieMundi/sms-3ds (https://github.com/SalvieMundi/sms-3ds): a fork of this port; its room for
+  32 EFB copy readbacks a frame lets Noki Bay's goop maps all be read back.
 - devkitPro's devkitARM, libctru and citro3d (https://devkitpro.org).
 - The CIA builder: makerom (3DSGuy's Project_CTR, https://github.com/3DSGuy/Project_CTR) and
   bannertool (Steveice10's, in diasurgical's fork: https://github.com/diasurgical/bannertool).

@@ -5,7 +5,7 @@ game code is compiled for the 3DS's ARM CPU, its GameCube graphics (GX) are tran
 3DS's PICA200 GPU, and its sound plays on the 3DS's DSP. No game data, art or music is included:
 the port reads everything from **your own disc image** on the SD card.
 
-## Status: 0.1.2-beta
+## Status: 0.1.3-beta
 
 What works:
 
@@ -20,6 +20,9 @@ Plaza mostly at the game's own cap of 30 frames a second, Ricco Harbor about 29,
 
 Known issues:
 
+- The sand bird ([issue #6](https://github.com/ikevik/sms-3ds/issues/6)): some players have seen the
+  game crash on the way in from Gelato Beach, or the stage run at 3 to 4 frames a second. Not
+  reproduced yet: a New 3DS started straight in the stage ran it at a steady 30 frames a second.
 - The final Bowser fight runs slowly: its hot-tub water is drawn by the CPU.
 - The Old 3DS is not supported: it is too slow.
 - The bottom screen shows the port's status text (frame times and counts), not a game screen.
@@ -64,18 +67,22 @@ It writes `output/sms3ds.cia` and `output/sd-card/` (the same SD files as above,
 the same icon). Copy `sms3ds.cia` to `SD:/cias/`, then in FBI choose SD → cias → sms3ds.cia →
 Install CIA. Please don't share the built `.cia`: it carries art and music from your disc.
 
-### If it doesn't start
+### If it doesn't start, or it crashes
 
 - **"The disc image can't be used":** the game checks `SD:/sms/GMSE01.iso` before it starts, and
   the message says what is wrong. It must be the USA disc (GMSE01); a plain `.iso` of
-  1,459,978,240 bytes is the safe choice. An image cut short by a copy that stopped part of the way
-  is the usual cause: copy it to the SD card again and check that the size matches.
-- **Stuck at the Nintendo logo:** after 30 s the bottom screen says so. The image passed the check
-  but is damaged inside, or the SD card stopped answering: copy the image again, or try another
-  card.
+  1,459,978,240 bytes is the safe choice. If the message says the image is cut short, check the one
+  on your computer: if that one is the right size, copy it to the SD card again; if not, dump the
+  disc again. A compressed image (`.rvz`, `.wia`, `.gcz`) converts to a plain `.iso` in Dolphin.
+- **Black screen after the Nintendo logo:** after 30 s the bottom screen says "Stuck at the logo?".
+  The image passed the check but is damaged inside, or the SD card stopped answering: copy the
+  image again, or try another card.
 - **"The game stopped" on the bottom screen:** a fatal error. Copy `SD:/sms/log.txt` off the card
   before starting the game again (the next start keeps it as `log-prev.txt`, and the one after
   that replaces it), and attach it to an issue.
+- **Luma3DS's "An exception occurred" screen:** a crash the game couldn't catch. Attach
+  `SD:/sms/log.txt` (or `log-prev.txt` if the game has been started again since) and the crash
+  dump the screen names (in `SD:/luma/dumps/arm11/`) to an issue.
 
 ## Controls
 
@@ -197,8 +204,9 @@ The port is built from, or takes code from:
 | [doldecomp/sms](https://github.com/doldecomp/sms) | The Super Mario Sunshine decompilation (CC0). sms-english forked from it; game code that looks wrong in sms-english is checked against it. |
 | [chasem-dev/sms-english](https://github.com/chasem-dev/sms-english) | The decompilation the game code is built from (`decomp/`, CC0), complete for the US version (GMSE01). |
 | [chasem-dev/sms-pc-port](https://github.com/chasem-dev/sms-pc-port) | The native PC port this one is built on (`ext/sms-pc-port/`, MIT): its stand-ins for the GameCube SDK, its GX front end and texture decoders, and its decomp patches. The 3DS changes to it are in `patches/sms-port/`. |
-| [chasem-dev/sms-switch](https://github.com/chasem-dev/sms-switch) | The POSIX shim headers in `platform/3ds/include/` (MIT), and the layout of a console port on top of sms-pc-port. |
+| chasem-dev/sms-switch (no longer public) | The POSIX shim headers in `platform/3ds/include/` (MIT), and the layout of a console port on top of sms-pc-port. |
 | [chasem-dev/sms-launcher](https://github.com/chasem-dev/sms-launcher) | The bring-your-own-disc model: the player's disc image is checked, and nothing from it ships. |
+| [SalvieMundi/sms-3ds](https://github.com/SalvieMundi/sms-3ds) | A fork of this port. Its room for 32 EFB copy readbacks a frame (8 before) is what lets Noki Bay's goop maps all be read back. |
 | [devkitPro](https://devkitpro.org): devkitARM, [libctru](https://github.com/devkitPro/libctru), [citro3d](https://github.com/devkitPro/citro3d) | The toolchain, the 3DS system library and the GPU library. `platform/3ds/pica/c3d_uniforms.c` stands in for citro3d's uniforms object (zlib licence). |
 | [3DSGuy/Project_CTR](https://github.com/3DSGuy/Project_CTR) | makerom, which builds the .cia (`scripts/cia/`). |
 | [diasurgical/bannertool](https://github.com/diasurgical/bannertool) | bannertool (Steveice10's, in diasurgical's fork), which makes the HOME Menu icon and banner. |
